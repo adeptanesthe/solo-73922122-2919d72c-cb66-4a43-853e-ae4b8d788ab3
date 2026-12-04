@@ -1,0 +1,16 @@
+services:
+  tail-trial:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: gsb-tail-trial:1.0
+    container_name: gsb-tail-trial
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+    # 内置合成样例已烘焙进镜像（/app/sample/synthetic_portfolio.csv）；
+    # 如需在不改镜像的情况下替换样例，可取消下面挂载：
+    # volumes:
+    #   - ./sample:/app/sample:ro
