@@ -6,6 +6,11 @@
 **原尾部权重**算出的贡献、以及新进入/退出尾部的情景，并支持更正单个情景权重、
 权重版本管理与旧版结果标记。
 
+试算响应**摘要优先**：首次只返回现有指标、原/减仓尾部/进出/系数变化五张表的
+总行数与取页参数；展开某张明细表或翻页时才按页取数，每页最多 50 行。改权重后
+回看旧记录，每页都用那次试算发起时的权重快照；服务端的回看留存有固定内存上限，
+被淘汰的记录只要原数据集还在仍可翻页（用发起时快照确定性重建，行顺序与精确值不变）。
+
 - 后端：FastAPI + 有理数精确计算（`fractions.Fraction`，计算链路不做任何提前舍入）
 - 前端：原生 HTML/CSS/JS（无 CDN、无构建步骤、无外部网络请求）
 - 部署：Dockerfile + Docker Compose，内置合成样例 `sample/synthetic_portfolio.csv`
@@ -134,8 +139,17 @@ S009,100,-120,-80,-80,-40,-80
    一律标为旧版；点击任意历史行可回看该次完整结果。
 6. **结果展示**：四张指标卡（原尾部均值、减仓尾部均值、差值 Δ、所选持仓原尾部贡献，
    均可展开精确分数）；原/减两组尾部明细表（截止损失、临界组、λ 精确分数、
-   逐情景系数与计入权重，分页）；**新进入尾部**与**退出尾部**两张清单
-   （含两边损失与系数，分页），以及“系数变化的保留情景”折叠表。
+   逐情景系数与计入权重）、**新进入尾部**与**退出尾部**两张清单（含两边损失与系数），
+   以及“系数变化的保留情景”表。
+   五张明细表默认**收起**，只显示总行数；点“查看明细”或翻页时才取所需页
+   （每次最多 50 行）。加载中 / 失败 / 重试状态各自独立，摘要始终可看。
+7. **迟到响应隔离**：每条试算记录独立保存“展开状态 + 当前页 + 页缓存”。切换记录或
+   页码后，迟到的明细响应只写入**原记录原页**的缓存，不会渲染到当前视图；
+   再次回到该记录该页时直接复用，也不重复请求。
+8. **回看留存**：服务端最多留存 32 次试算结果、合计最多 120,000 行明细（固定常量，
+   LRU 淘汰，故留存内存有确定上限）。被淘汰的记录在取页时按“原数据集 + 该次发起时
+   的权重快照”确定性重建，只要数据集还在就能继续翻页，行顺序与精确值同当初完全一致。
+   快照缺失或与 `trial_id` 不符时返回 409，绝不悄悄改用当前权重。
 
 ---
 
@@ -147,13 +161,17 @@ S009,100,-120,-80,-80,-40,-80
 | GET | `/api/sample.csv` | 内置合成样例下载 |
 | POST | `/api/upload` | `multipart/form-data`，字段 `file`；返回 `dataset_id`、`ids`、`weights`、`holdings`、`total_weight` 等 |
 | GET | `/api/datasets/{id}` | 数据集元信息 |
-| POST | `/api/trial` | JSON：`{dataset_id, holding, weights?: int[], revision?: str, include_rows?: bool}` |
+| POST | `/api/trial` | JSON：`{dataset_id, holding, weights?: int[], revision?: str, include_rows?: bool, summary_only?: bool, retain?: bool}`；原有调用语义不变 |
+| POST | `/api/trial/details` | JSON：`{dataset_id, holding, trial_id?, weights?: int[], revision?, table, offset, limit}`；返回一页明细（≤50 行） |
+| GET | `/api/trial/details/limits` | 每页上限、可取的明细表、回看留存上限与当前占用 |
 
-`/api/trial` 响应核心结构（节选）：
+`/api/trial` 响应核心结构（节选；默认 `summary_only=false`，与原调用一致）：
 
 ```json
 {
   "revision": "v1",
+  "trial_id": "0123456789abcdef...",
+  "summary_only": false,
   "weights_signature": "...",
   "request_weights_signature": "...",
   "original": {
@@ -172,12 +190,37 @@ S009,100,-120,-80,-80,-40,-80
                    "cents": {"num": "...", "den": "..."},
                    "yuan":  {...}, "share_percent": "..."},
   "diff": {"entered_count": 2, "exited_count": 0, "factor_changed_count": 1,
-           "entered": [...], "exited": [...], "factor_changed": [...]}
+           "entered": [...], "exited": [...], "factor_changed": [...]},
+  "detail": {"page_size": 50, "trial_id": "...",
+             "tables": {"original": {"total": 3, "page_size": 50, "page_count": 1},
+                        "reduced": {...}, "entered": {...}, "exited": {...},
+                        "factor_changed": {...}}},
+  "retained": true
 }
 ```
 
+`summary_only=true`（页面使用）时，`original.scenarios`、`reduced.scenarios`
+与 `diff.entered/exited/factor_changed` 明细行都不返回，只保留指标、各表
+`total/page_size/page_count` 与 `trial_id`；`include_rows=false` 仍按原有语义
+只省略两组尾部的 `scenarios`。`retain=true` 把结果放入有上限的回看缓存。
+
+`/api/trial/details` 返回：
+
+```json
+{"trial_id": "...", "table": "original", "offset": 50, "limit": 50,
+ "total": 2504, "page_size": 50, "returned": 50, "has_more": true,
+ "rows": [{"id": "...", "loss": 123, "weight": 3, "fn": 1, "fd": 1}, ...],
+ "cache": "hit"}
+```
+
+`rows` 的元素字段与完整 `/api/trial` 响应里的同表行完全相同，顺序一致。
+`cache` 为 `hit`（直接读服务端留存）或 `rebuilt`（留存已被 LRU 淘汰，按
+发起时权重快照重建）。`limit>50`、未知 `table` 返回 400；`trial_id` 与
+快照不一致返回 409。
+
 错误：CSV/权重/持仓问题返回 400（中文 detail），未知数据集返回 404，
-上传超过 64MB 返回 413。数据集保存在进程内存（最多保留 16 个，LRU 淘汰），重启清空。
+上传超过 64MB 返回 413。数据集保存在进程内存（最多保留 16 个，LRU 淘汰），
+回看留存上限为 32 次试算 / 120,000 行明细，重启清空。
 
 ---
 
@@ -186,23 +229,29 @@ S009,100,-120,-80,-80,-40,-80
 ### 6.1 已实现
 
 - FastAPI 应用（`app/main.py`）：页面与静态资源托管、健康检查、样例下载、
-  上传解析校验、试算 API、内存数据集存储与错误码。
+  上传解析校验、试算 API（摘要优先 + 原有完整响应兼容）、明细按页 API、
+  固定上限的回看留存与 LRU（淘汰后按快照重建）、内存数据集存储与错误码。
 - 精确尾部引擎（`app/core.py`）：CSV 解析（中英文表头别名、BOM、严格整数）、
   同额组临界比例 `λ=(T−A)/B`、`Fraction` 全链路均值/贡献/差值、
-  进出/系数变化 diff、精确分数与展示串序列化、权重 SHA-256 签名。
+  进出/系数变化 diff、精确分数与展示串序列化、权重 SHA-256 签名、
+  稳定 `trial_id`（同输入同 ID）与明细页序列化。
 - 单页工作台（`app/static/index.html` + `styles.css` + `app.js`，零外部依赖）：
   上传/样例一键载入、持仓 chips 反复试算、权重分页更正与校验、
-  版本徽标、旧版横幅、历史记录回看、晚到旧结果标记、全部表格分页/筛选、
-  精确分数展开、响应式布局。
+  版本徽标、旧版横幅、历史记录回看、晚到旧结果标记、权重表分页/筛选、
+  五张明细表按需取页（收起/展开、上一页/下一页、失败单独重试）、
+  迟到响应隔离、精确分数展开、响应式布局。
 - 部署与样例：`Dockerfile`（python:3.12-slim + 健康检查）、`compose.yaml`、
   `requirements.txt`（与实测版本对齐）、`.dockerignore`、
   合成样例 `sample/synthetic_portfolio.csv`（112 情景 × 5 持仓，确定性生成器
   `scripts/make_sample.py`，内含构造好的临界同额结构）。
 - 测试与核对脚本：`tests/test_core.py`（46 项纯标准库断言）、
   `tests/verify_e2e.py`（38 项 FastAPI TestClient/HTTP 级核对，含 50k×20 与
-  50k 全同额极端用例）、`tests/frontend_smoke.mjs`（27 项 jsdom 真实 DOM
-  流程冒烟，需 jsdom）、手工夹具 `tests/fixtures/critical_tie.csv`、
-  `tests/fixtures/weight_swap.csv`。
+  50k 全同额极端用例）、`tests/verify_detail_paging.py`（54 项明细分页/回看/
+  留存核对，含 50k 逐页拼回与改权重回看）、`tests/frontend_smoke.mjs`（28 项
+  jsdom DOM 流程冒烟）、`tests/frontend_detail_smoke.mjs`（13 项按需取页/旧版
+  回看冒烟）、`tests/frontend_detail_retry.mjs`（6 项取页失败重试冒烟）、
+  `tests/frontend_detail_late.mjs`（4 项迟到响应隔离冒烟），手工夹具
+  `tests/fixtures/critical_tie.csv`、`tests/fixtures/weight_swap.csv`。
 
 ### 6.2 已验证（本环境实际跑过）
 
@@ -227,23 +276,48 @@ S009,100,-120,-80,-80,-40,-80
    一键载入样例→自动试算→指标/精确分数/系数 2/5/进出 6 与 8 全部渲染；
    更正 S001 权重后版本 v0→v1、旧版横幅与历史“旧版 · v0”标记出现且旧结果保留；
    点“用当前权重重算”后新记录为当前 v1、横幅消失；点历史 v0 行可回看并重现旧版横幅；
-   权重表分页翻页正常。**27/27 通过；`node --check app/static/app.js` 通过。**
+   权重表分页翻页正常。**28/28 通过；`node --check app/static/app.js` 通过。**
 5. **规模与健壮性**：50,000×20 CSV（5.4MB）上传解析约 2.2s、单次双尾部试算约 0.75s
    （TestClient 口径）；50,000 情景损失全相同的最大同额组用例 `λ=1/20`、
    50k 成员全部比例计入（含响应序列化约 3.7s）；21 持仓、50001 情景、
    零/负权重、坏整数、长度不符、未知数据集/持仓等均正确返回 400/404。
-6. **交付核对**：`git status`/`git diff --stat` 核对全部新增/修改文件；
+6. **明细按需取页 / 回看（`tests/verify_detail_paging.py` 54/54 通过，实测数据）**：
+   - 样例首次 `summary_only` 响应 2,239 B，不含任何明细行；原尾部 8 行、
+     退出 8 行、进入 6 行、系数变化 0 行，五张表逐页拼接与完整响应逐字节一致。
+   - **50,000 情景实测**（50k×20，明细共 5,968 行）：完整内联响应 373,404 B；
+     `summary_only` 摘要 2,468 B（约为完整响应的 0.7%）；只打开原尾部第 1 页时
+     “摘要 + 1 页” = 5,504 B（完整传输量的 1.5%），单页 3,022–3,036 B；
+     原尾部 2,504 行分 51 页、减仓尾部 2,482 行分 50 页、进入 480 行 10 页、
+     退出 502 行 11 页，共 122 页。逐页拼回每张表均与完整响应完全相同。
+   - **改权重后回看旧页**：样例把 S009 `100→5000`（v0→v1，W 11200→16100），
+     旧 v0 记录各页用 v0 快照取回，与旧完整响应逐字节一致；新记录用 v1 快照，
+     两条记录的原尾部成员不同。对缓存中的旧记录误用新快照返回 409；
+     淘汰后的旧记录不携带快照也返回 409，不串记录。
+   - **固定内存上限**：留存 32 次 / 120,000 行明细（LRU）。连续 40 次 50k 试算后
+     留存仍为上限内的 0–32 条；单次最大用例（50k 全同额、10 万明细行）留存占用
+     tracemalloc 峰值约 20 MB。被 LRU 淘汰的旧记录翻页仍可重建，内容一致。
+   - **前端按需取页/重试/迟到隔离**（jsdom 真实 DOM，三个冒烟脚本
+     13/13、6/6、4/4 通过）：首次试算后无任何明细请求，展开才取页且请求体带有
+     该记录发起时的 112 个权重快照；改权重后回看 v0 记录，后续取页仍带 v0 快照；
+     人为让一页失败时错误块与“重试本页”独立出现、四张指标卡与摘要保留，
+     重试后同一页成功；明细请求在飞行中切换记录/页码，迟到响应只落入原记录页缓存，
+     不渲染到当前视图，回到原记录时直接复用。
+7. **交付核对**：`git status`/`git diff --stat` 核对全部新增/修改文件；
    `compose.yaml` 通过 YAML 解析校验；页面与静态资源经真实 HTTP 200 返回。
 
 复现命令：
 
 ```bash
 python3 tests/test_core.py
-PYTHONPATH=/tmp/pylibs python3 tests/verify_e2e.py   # 需 fastapi 等依赖
+PYTHONPATH=/tmp/pylibs python3 tests/verify_e2e.py           # 需 fastapi 等依赖
+PYTHONPATH=/tmp/pylibs python3 tests/verify_detail_paging.py  # 明细分页/回看/留存
 node --check app/static/app.js
 # 另起服务后：
 PYTHONPATH=/tmp/pylibs python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 &
 node tests/frontend_smoke.mjs
+node tests/frontend_detail_smoke.mjs
+node tests/frontend_detail_retry.mjs
+node tests/frontend_detail_late.mjs
 ```
 
 > 注：本沙箱内系统 Python 无 pip/venv 且**没有 docker CLI / daemon**，
@@ -258,7 +332,13 @@ node tests/frontend_smoke.mjs
   执行一次 `docker compose up --build` 做最终冒烟。
 - 数据集与试算状态仅在 FastAPI 进程内存（离线单用户工作台定位）；
   多进程/多 worker 下上传与试算需打到同一 worker（当前 Compose 为单 worker，
-  与本场景匹配）；重启后需重新上传。
+  与本场景匹配）；重启后需重新上传，回看记录也清空。
+- 回看留存的“行数上限”以明细行计：50,000 情景全同额时单次结果可达 10 万行，
+  tracemalloc 峰值约 20 MB。条数上限 32 与行数上限 120,000 同时生效，因此
+  实际内存上限由“120,000 行”这一固定常量决定（单次结果超过该预算时不入缓存，
+  但可由原数据集重建）。若未来提高单次规模，需同步调整。
+- 明细页数据从服务端留存或按快照重算；重算路径的一次试算耗时与完整试算相同
+  （50k 约 0.75–0.8s），已被淘汰的旧记录首次翻页会有这一延迟，随后重新进入缓存。
 - 前端未做真实 Chromium/Playwright 浏览器截图级验证（沙箱无浏览器），
   以 jsdom DOM 流程冒烟 + 语法检查 + 真实 HTTP API 测试替代；
   复杂 CSS 布局（如窄屏）未做视觉回归。

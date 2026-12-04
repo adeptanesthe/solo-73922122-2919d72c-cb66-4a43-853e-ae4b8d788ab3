@@ -93,6 +93,29 @@ def weights_signature(weights: Iterable[int]) -> str:
     return h.hexdigest()
 
 
+def trial_id_for(
+    dataset_id: str,
+    holding: str,
+    revision: str | None,
+    weights: Iterable[int],
+) -> str:
+    """一次试算的稳定标识：相同输入（数据集/持仓/版本/权重快照）得到相同 ID。
+
+    该 ID 既用于服务端分页缓存，也让客户端在缓存被淘汰后携带发起时的
+    权重快照重建同一试算。
+    """
+    h = hashlib.sha256()
+    h.update(b"tail-trial\0")
+    h.update(dataset_id.encode("utf-8"))
+    h.update(b"\0")
+    h.update(holding.encode("utf-8"))
+    h.update(b"\0")
+    h.update((revision or "").encode("utf-8"))
+    h.update(b"\0")
+    h.update(weights_signature(weights).encode("ascii"))
+    return h.hexdigest()[:32]
+
+
 # ---------------------------------------------------------------------------
 # CSV 解析
 # ---------------------------------------------------------------------------
@@ -385,6 +408,8 @@ class TrialResult:
     holding_key: str
     revision: str | None
     weights_signature: str
+    request_weights_signature: str
+    trial_id: str
     weights: list[int]
     original: TailResult
     reduced: TailResult
@@ -474,11 +499,14 @@ def run_trial(
         dataset.ids, w, dataset.base_loss, reduced_losses,
         orig_tail, red_tail)
 
+    sig = weights_signature(w)
     return TrialResult(
         dataset_id=dataset.id,
         holding_key=h.key,
         revision=revision,
-        weights_signature=weights_signature(w),
+        weights_signature=sig,
+        request_weights_signature=sig,
+        trial_id=trial_id_for(dataset.id, h.key, revision, w),
         weights=w,
         original=orig_tail,
         reduced=red_tail,
@@ -523,6 +551,20 @@ def fraction_payload(f: Fraction, decimal_places: int = 6) -> dict[str, Any]:
     }
 
 
+DETAIL_PAGE_SIZE = 50
+DETAIL_TABLES = ("original", "reduced", "entered", "exited", "factor_changed")
+
+
+def tail_row_payload(r: TailRow) -> dict[str, Any]:
+    return {
+        "id": r.id,
+        "loss": r.loss,
+        "weight": r.weight,
+        "fn": r.factor.numerator,
+        "fd": r.factor.denominator,
+    }
+
+
 def tail_payload(t: TailResult, with_rows: bool = True) -> dict[str, Any]:
     bp = t.boundary
     payload: dict[str, Any] = {
@@ -543,16 +585,7 @@ def tail_payload(t: TailResult, with_rows: bool = True) -> dict[str, Any]:
         "tail_member_count": len(t.rows),
     }
     if with_rows:
-        payload["scenarios"] = [
-            {
-                "id": r.id,
-                "loss": r.loss,
-                "weight": r.weight,
-                "fn": r.factor.numerator,
-                "fd": r.factor.denominator,
-            }
-            for r in t.rows
-        ]
+        payload["scenarios"] = [tail_row_payload(r) for r in t.rows]
     return payload
 
 
@@ -569,15 +602,72 @@ def diff_row_payload(d: DiffRow) -> dict[str, Any]:
     }
 
 
-def trial_payload(tr: TrialResult, include_rows: bool = True) -> dict[str, Any]:
-    delta = tr.reduced.mean_loss - tr.original.mean_loss
+def detail_table_counts(tr: TrialResult) -> dict[str, int]:
+    """各明细表的总行数。首次响应只返回这些计数与分页参数。"""
     return {
+        "original": len(tr.original.rows),
+        "reduced": len(tr.reduced.rows),
+        "entered": len(tr.entered),
+        "exited": len(tr.exited),
+        "factor_changed": len(tr.factor_changed),
+    }
+
+
+def detail_descriptor(tr: TrialResult) -> dict[str, Any]:
+    counts = detail_table_counts(tr)
+    return {
+        "page_size": DETAIL_PAGE_SIZE,
+        "trial_id": tr.trial_id,
+        "tables": {
+            name: {
+                "total": counts[name],
+                "page_size": DETAIL_PAGE_SIZE,
+                "page_count": max(1, (counts[name] + DETAIL_PAGE_SIZE - 1)
+                                  // DETAIL_PAGE_SIZE),
+            }
+            for name in DETAIL_TABLES
+        },
+    }
+
+
+def detail_table_rows(tr: TrialResult, table: str) -> list[dict[str, Any]]:
+    if table == "original":
+        return [tail_row_payload(r) for r in tr.original.rows]
+    if table == "reduced":
+        return [tail_row_payload(r) for r in tr.reduced.rows]
+    if table == "entered":
+        return [diff_row_payload(d) for d in tr.entered]
+    if table == "exited":
+        return [diff_row_payload(d) for d in tr.exited]
+    if table == "factor_changed":
+        return [diff_row_payload(d) for d in tr.factor_changed]
+    raise ValueError(f"未知明细表: {table!r}")
+
+
+def trial_payload(
+    tr: TrialResult,
+    include_rows: bool = True,
+    summary_only: bool = False,
+) -> dict[str, Any]:
+    """试算响应。
+
+    * ``summary_only=True``：只返回指标、各表总行数与分页信息，不含任何明细行
+      （新的按需取页流程）。
+    * ``summary_only=False``：保持原有的完整响应；``include_rows`` 控制两组
+      尾部 ``scenarios`` 是否内联（原有调用兼容）。
+    """
+    delta = tr.reduced.mean_loss - tr.original.mean_loss
+    with_rows = include_rows and not summary_only
+    payload: dict[str, Any] = {
         "dataset_id": tr.dataset_id,
         "holding": tr.holding_key,
         "revision": tr.revision,
+        "trial_id": tr.trial_id,
         "weights_signature": tr.weights_signature,
-        "original": tail_payload(tr.original, include_rows),
-        "reduced": tail_payload(tr.reduced, include_rows),
+        "request_weights_signature": tr.request_weights_signature,
+        "summary_only": summary_only,
+        "original": tail_payload(tr.original, with_rows),
+        "reduced": tail_payload(tr.reduced, with_rows),
         "delta_mean_cents": fraction_payload(delta, 6),
         "delta_mean_yuan": fraction_payload(delta / 100, 8),
         "contribution": {
@@ -595,9 +685,45 @@ def trial_payload(tr: TrialResult, include_rows: bool = True) -> dict[str, Any]:
             "entered_count": len(tr.entered),
             "exited_count": len(tr.exited),
             "factor_changed_count": len(tr.factor_changed),
-            "entered": [diff_row_payload(d) for d in tr.entered],
-            "exited": [diff_row_payload(d) for d in tr.exited],
-            "factor_changed": [diff_row_payload(d) for d in tr.factor_changed],
         },
+        "detail": detail_descriptor(tr),
         "limits": {"max_scenarios": MAX_SCENARIOS, "max_holdings": MAX_HOLDINGS},
+    }
+    if not summary_only:
+        payload["diff"]["entered"] = [diff_row_payload(d) for d in tr.entered]
+        payload["diff"]["exited"] = [diff_row_payload(d) for d in tr.exited]
+        payload["diff"]["factor_changed"] = [
+            diff_row_payload(d) for d in tr.factor_changed]
+    return payload
+
+
+def detail_page_payload(
+    tr: TrialResult,
+    table: str,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    """某一明细表的指定页（offset/limit），行顺序与完整试算完全相同。"""
+    if table not in DETAIL_TABLES:
+        raise ValueError(f"未知明细表: {table!r}")
+    if offset < 0:
+        raise ValueError("offset 必须 >= 0")
+    if not (1 <= limit <= DETAIL_PAGE_SIZE):
+        raise ValueError(f"limit 必须在 1..{DETAIL_PAGE_SIZE} 之间")
+    rows = detail_table_rows(tr, table)
+    page = rows[offset:offset + limit]
+    return {
+        "trial_id": tr.trial_id,
+        "dataset_id": tr.dataset_id,
+        "holding": tr.holding_key,
+        "revision": tr.revision,
+        "weights_signature": tr.weights_signature,
+        "table": table,
+        "offset": offset,
+        "limit": limit,
+        "total": len(rows),
+        "page_size": DETAIL_PAGE_SIZE,
+        "returned": len(page),
+        "has_more": offset + len(page) < len(rows),
+        "rows": page,
     }

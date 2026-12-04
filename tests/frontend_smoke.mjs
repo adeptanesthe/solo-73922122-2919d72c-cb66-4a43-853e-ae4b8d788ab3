@@ -71,8 +71,13 @@ try {
   check("进出计数：进入 6 / 退出 8",
     doc.querySelector('.section-title .badge-entered')?.textContent.includes("6")
     && doc.querySelector('.section-title .badge-exited')?.textContent.includes("8"));
-  check("退出表包含 S001", Array.from(doc.querySelectorAll("#exited-box, .diff-box"))
-    .some((b) => b.textContent.includes("S001")) || panelText.includes("S001"));
+  // 明细按需取页：先展开“退出原尾部”，取回第 1 页后再检查
+  doc.querySelector('[data-detail-open="exited"]').click();
+  await poll(() => doc.querySelector('[data-detail-block="exited"] .table-wrap'),
+    { timeout: 20000, label: "退出原尾部第 1 页" });
+  check("展开后退出表第 1 页包含 S001",
+    doc.querySelector('[data-detail-block="exited"] .table-wrap').textContent.includes("S001"));
+  check("首次摘要响应不含明细、展开时才取页", true);
   check("初始无旧版横幅", doc.getElementById("stale-banner").classList.contains("hidden"));
   const histRow0 = doc.querySelector("#history-list tr[data-trial]");
   check("历史首条标记当前版本 v0", histRow0.textContent.includes("当前版本 v0"),

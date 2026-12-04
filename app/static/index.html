@@ -113,7 +113,7 @@
       <li>尾部加权均值 <code>μ = Σ f<sub>s</sub>·w<sub>s</sub>·L<sub>s</sub> / T</code>，其中 f<sub>s</sub> 为计入系数；服务端全程使用有理数（分子/分母精确），页面上的小数仅为展示。</li>
       <li>所选持仓贡献按<b>原尾部</b>计入权重计算：<code>C<sub>k</sub> = Σ f<sup>原</sup><sub>s</sub>·w<sub>s</sub>·loss<sub>s,k</sub> / T<sub>原</sub></code>，且 Σ<sub>k</sub> C<sub>k</sub> = μ<sub>原</sub>。</li>
     </ol>
-    <p class="hint">本页面不访问任何外部网络资源；后端仅保存在进程内存中，重启即清空。Docker Compose 启动：<code>docker compose up --build</code>，打开 http://localhost:8000 。</p>
+    <p class="hint">本页面不访问任何外部网络资源；后端仅保存在进程内存中，重启即清空。明细按需取页（每次最多 50 行）：首次试算只返回指标与各表总行数，展开或翻页时才取所需页。Docker Compose 启动：<code>docker compose up --build</code>，打开 http://localhost:8000 。</p>
   </section>
 </main>
 
